@@ -379,51 +379,65 @@ const parseRulesSheet = (workbook) => {
   );
   if (!sheet) return rules;
 
-  const parseNumberFromRow = (values) => {
-    for (let i = values.length - 1; i >= 0; i -= 1) {
-      const val = unwrapCellValue(values[i]);
-      if (typeof val === 'number' && Number.isFinite(val)) return val;
-      if (typeof val === 'string') {
-        const m = val.match(/(\d+(?:\.\d+)?)/);
-        if (m) return Number(m[1]);
-      }
+  const parseStrictNumber = (raw) => {
+    const val = unwrapCellValue(raw);
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val === 'string') {
+      const m = val.trim().match(/^(\d+(?:\.\d+)?)$/);
+      if (m) return Number(m[1]);
     }
     return null;
   };
 
+  let inNotesSection = false;
   sheet.eachRow({ includeEmpty: false }, (row) => {
-    const rawValues = row.values.slice(1);
-    const label = rawValues
-      .map((v) => cellToString(v))
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase();
+    if (inNotesSection) return;
 
-    if (!label) return;
+    const cells = [];
+    row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
+      const raw = unwrapCellValue(cell.value);
+      const text = cellToString(raw);
+      if (text) cells.push({ colNumber, raw, text });
+    });
+    if (cells.length === 0) return;
+
+    const label = cells[0].text.toLowerCase();
+    // Stop once we enter the Notes / Assumptions prose section
+    if (/^notes\b|^assumptions\b|^\d+\./.test(label) || label.length > 90) {
+      if (/^notes\b/.test(label)) inNotesSection = true;
+      return;
+    }
+
+    // Only read the adjacent value cell (different text from merged heading cells)
+    const valueCell = cells.find((c) => c.colNumber > cells[0].colNumber);
+    if (!valueCell) return;
+
+    const valueText = valueCell.text.toLowerCase().trim();
 
     if (
-      (label.includes('weekday') || label.includes('mon')) &&
+      (label.includes('weekday') || label.includes('mon-fri') || label.includes('mon–fri')) &&
       (label.includes('std') || label.includes('standard') || label.includes('hour'))
     ) {
-      const num = parseNumberFromRow(rawValues);
+      const num = parseStrictNumber(valueCell.raw);
       if (num !== null && num > 0 && num <= 24) rules.weekdayStdHours = num;
     } else if (
-      label.includes('saturday') &&
-      (label.includes('std') || label.includes('standard') || label.includes('hour'))
+      label.includes('working saturday') ||
+      (label.includes('saturday') &&
+        (label.includes('std') || label.includes('standard') || label.includes('hour')))
     ) {
-      const num = parseNumberFromRow(rawValues);
+      const num = parseStrictNumber(valueCell.raw);
       if (num !== null && num > 0 && num <= 24) rules.workingSaturdayStdHours = num;
     } else if (
       label.includes('holiday') &&
       (label.includes('ot') || label.includes('overtime'))
     ) {
-      if (/\b(no|false|0|exclude)\b/i.test(label)) {
+      if (/^(no|false|0|n)$/i.test(valueText)) {
         rules.countHolidayAsOT = false;
-      } else if (/\b(yes|true|1|count|include)\b/i.test(label)) {
+      } else if (/^(yes|true|1|y)$/i.test(valueText)) {
         rules.countHolidayAsOT = true;
       }
     } else if (label.includes('threshold')) {
-      const num = parseNumberFromRow(rawValues);
+      const num = parseStrictNumber(valueCell.raw);
       if (num !== null && num >= 0 && num <= 600) rules.otThresholdMinutes = num;
     }
   });
@@ -597,32 +611,64 @@ const buildDayEntry = ({
       checkInMins !== null ? formatClockTime(checkInMins) : '';
     const excelWorkedMins = parseDurationToMins(rowData.totalWorkedRaw);
 
-    const isAbsentRow = /absent/i.test(status) || checkInMins === null;
+    const isIncompleteStatus = /incomplete/i.test(status);
+    const isLeaveStatus = /leave/i.test(status) || /leave/i.test(rawStatus || '');
+    const isAbsentRow =
+      (!isIncompleteStatus && (/absent/i.test(status) || isLeaveStatus || checkInMins === null));
     const isIncompleteRow =
       !isAbsentRow &&
-      (/incomplete/i.test(status) || checkOutMins === null);
+      (isIncompleteStatus || checkOutMins === null);
 
-    if (isAbsentRow) {
-      slots = [];
+    // Excel counts late marks on Late rows AND Incomplete working days with Check In after 09:30
+    if (
+      !isHolidayOrOff &&
+      !isLate &&
+      isIncompleteStatus &&
+      checkInMins !== null &&
+      checkInMins > 9 * 60 + 30
+    ) {
+      isLate = true;
+    }
+
+    if (isIncompleteRow || (isIncompleteStatus && checkInMins === null)) {
+      slots =
+        checkInFormatted
+          ? [
+              {
+                checkIn: checkInFormatted,
+                checkOut: 'OPEN',
+                duration: '0:00',
+                durationMins: 0,
+              },
+            ]
+          : [];
       totalWorkedMins = 0;
-      totalBreakMins = 0;
+      const excelBreakMins = parseDurationToMins(rowData.breakHoursRaw);
+      totalBreakMins = excelBreakMins !== null ? excelBreakMins : 0;
+      status = 'Incomplete';
+    } else if (isAbsentRow) {
+      const excelBreakMins = parseDurationToMins(rowData.breakHoursRaw);
+      totalWorkedMins = excelWorkedMins !== null ? excelWorkedMins : 0;
+      totalBreakMins = excelBreakMins !== null ? excelBreakMins : 0;
+      if (checkInMins === null && checkOutMins !== null && totalWorkedMins > 0) {
+        slots = [
+          {
+            checkIn: '',
+            checkOut: formatClockTime(checkOutMins),
+            duration: formatMinutesHHMM(totalWorkedMins),
+            durationMins: totalWorkedMins,
+          },
+        ];
+      } else {
+        slots = [];
+      }
       if (isHolidayOrOff && !/absent/i.test(rawStatus || '')) {
         status = defaultStatus;
+      } else if (isLeaveStatus) {
+        status = rawStatus.trim();
       } else if (!/absent|holiday|off/i.test(status)) {
         status = isHolidayOrOff ? defaultStatus : 'Absent';
       }
-    } else if (isIncompleteRow) {
-      slots = [
-        {
-          checkIn: checkInFormatted,
-          checkOut: 'OPEN',
-          duration: '0:00',
-          durationMins: 0,
-        },
-      ];
-      totalWorkedMins = 0;
-      totalBreakMins = 0;
-      status = 'Incomplete';
     } else {
       // Closed attendance day: exact timestamps, no 5-minute rounding
       const safeCheckOutMins =
@@ -880,11 +926,13 @@ export const parseAttendanceWorkbook = async (buffer, fileName = 'upload.xlsx') 
 
       days.push(day);
 
-      if (/^(present|late)$/i.test(day.status)) {
+      if (/^(present|late|incomplete)$/i.test(day.status) || day.totalWorkedMins > 0) {
         daysPresent += 1;
-      } else if (/^absent$/i.test(day.status)) {
+      }
+      if (/^absent$/i.test(day.status)) {
         absentDays += 1;
-      } else if (/^incomplete$/i.test(day.status)) {
+      }
+      if (/^incomplete$/i.test(day.status)) {
         incompleteDays += 1;
       }
 
